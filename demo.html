@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8" />
+<title>Démo — ExcelTableViewer full JS</title>
+<script src="xlsx.full.min.js"></script>
+<style>
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    color: #1f2430;
+    max-width: 760px;
+    margin: 40px auto;
+    padding: 0 20px;
+  }
+  h1 { font-size: 20px; margin-bottom: 4px; }
+  p.lead { color: #6b7080; font-size: 14px; margin-top: 0; }
+  .etv-container { margin-top: 24px; }
+  .etv-loading { color: #44495a; font-size: 14px; padding: 10px 0; }
+  .etv-error {
+    padding: 12px 14px; border-radius: 8px; background: #fdecec;
+    border: 1px solid #f3b9b9; color: #9a2c2c; font-size: 14px;
+  }
+  .etv-empty { color: #6b7080; font-size: 14px; }
+  .etv-table-wrapper { overflow-x: auto; border: 1px solid #e2e5eb; border-radius: 10px; }
+  .etv-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  .etv-table thead th {
+    background: #1f2430; color: #fff; text-align: left;
+    padding: 10px 12px; font-weight: 600; white-space: nowrap;
+  }
+  .etv-table tbody td { padding: 8px 12px; border-bottom: 1px solid #edeff3; }
+  .etv-table tbody tr:nth-child(even) { background: #f7f8fa; }
+  .etv-table tbody tr:hover { background: #eef2fc; }
+  .legend {
+    margin-top: 18px; font-size: 13px; color: #44495a;
+    background: #fafbfc; border: 1px solid #e2e5eb; border-radius: 8px; padding: 12px 14px;
+  }
+  .legend code { background: #eef0f4; padding: 1px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+  <h1>Démo ExcelTableViewer — version full JS</h1>
+  <p class="lead">
+    Chargez un fichier Excel local et parsez la feuille directement dans le navigateur avec SheetJS.
+  </p>
+
+  <div class="legend">
+    Chargez votre fichier Excel local, puis le tableau sera extrait depuis l'onglet
+    <code>activités entrantes</code> avec plage de titre <code>B6:Q6</code> et plage de contenu <code>B9:Q12</code>.
+  </div>
+
+  <div class="etv-container">
+    <label for="fileInput">Sélectionnez le fichier Excel :</label>
+    <input id="fileInput" type="file" accept=".xlsx,.xls" />
+    <div id="root" class="etv-container"></div>
+  </div>
+
+<script>
+// ====================================================================
+// Logique de parsing (identique à excelTableParser.js / au service Java)
+// ====================================================================
+function decodeRangeOrThrow(range, label) {
+  try {
+    return XLSX.utils.decode_range(String(range).trim());
+  } catch (e) {
+    throw new Error(`Plage de ${label} invalide : "${range}"`);
+  }
+}
+
+function getCellValue(sheet, r, c) {
+  const cell = sheet[XLSX.utils.encode_cell({ r, c })];
+  if (!cell) return null;
+  const raw = cell.w !== undefined && cell.w !== null ? cell.w : cell.v;
+  if (raw === undefined || raw === null) return null;
+  const text = String(raw).trim();
+  return text === "" ? null : text;
+}
+
+function findMerge(sheet, r, c, onlyVertical) {
+  const merges = sheet["!merges"] || [];
+  for (const merge of merges) {
+    const spansRows = merge.s.r !== merge.e.r;
+    if (onlyVertical && !spansRows) continue;
+    if (r >= merge.s.r && r <= merge.e.r && c >= merge.s.c && c <= merge.e.c) {
+      return { r: merge.s.r, c: merge.s.c };
+    }
+  }
+  return null;
+}
+
+function getMergeAwareValue(sheet, r, c) {
+  const direct = getCellValue(sheet, r, c);
+  if (direct) return direct;
+  const merge = findMerge(sheet, r, c, false);
+  return merge ? getCellValue(sheet, merge.r, merge.c) : direct;
+}
+
+function isOutlineGroupedRow(sheet, r) {
+  const rows = sheet["!rows"];
+  return Boolean(rows && rows[r] && rows[r].level > 0);
+}
+
+function extractHeaders(sheet, range) {
+  const headers = [];
+  for (let c = range.s.c; c <= range.e.c; c++) {
+    let label = "";
+    let previous = null;
+    for (let r = range.s.r; r <= range.e.r; r++) {
+      const value = getMergeAwareValue(sheet, r, c);
+      if (value && value !== previous) {
+        label = label ? `${label} - ${value}` : value;
+        previous = value;
+      }
+    }
+    headers.push(label);
+  }
+  return headers;
+}
+
+function extractContent(sheet, range) {
+  const result = [];
+  const firstCol = range.s.c;
+  const lastCol = range.e.c;
+  let currentGroupValue = null;
+
+  for (let r = range.s.r; r <= range.e.r; r++) {
+    const rawFirstColValue = getCellValue(sheet, r, firstCol);
+    const firstColEmpty = !rawFirstColValue;
+    let effectiveFirstColValue;
+
+    if (!firstColEmpty) {
+      effectiveFirstColValue = rawFirstColValue;
+      currentGroupValue = rawFirstColValue;
+    } else {
+      const merge = findMerge(sheet, r, firstCol, true);
+      const mergedValue = merge ? getCellValue(sheet, merge.r, merge.c) : null;
+
+      if (mergedValue) {
+        effectiveFirstColValue = mergedValue;
+        currentGroupValue = mergedValue;
+      } else if (isOutlineGroupedRow(sheet, r) && currentGroupValue) {
+        effectiveFirstColValue = currentGroupValue;
+      } else {
+        break; // ni fusion, ni regroupement : on arrête complètement la lecture
+      }
+    }
+
+    const rowValues = [];
+    for (let c = firstCol; c <= lastCol; c++) {
+      rowValues.push(c === firstCol ? effectiveFirstColValue : getCellValue(sheet, r, c));
+    }
+    result.push(rowValues);
+  }
+  return result;
+}
+
+function parseExcelTable(workbook, { sheetName, headerRange, contentRange }) {
+  const sheet = workbook.Sheets[sheetName];
+  if (!sheet) throw new Error(`Onglet introuvable : "${sheetName}"`);
+  const headerAddr = decodeRangeOrThrow(headerRange, "titre");
+  const contentAddr = decodeRangeOrThrow(contentRange, "contenu");
+  return {
+    headers: extractHeaders(sheet, headerAddr),
+    rows: extractContent(sheet, contentAddr),
+  };
+}
+
+function showMessage(message, className = "etv-loading") {
+  const root = document.getElementById("root");
+  root.innerHTML = `<p class="${className}">${message}</p>`;
+}
+
+function render(table) {
+  const root = document.getElementById("root");
+
+  if (!table.rows.length) {
+    root.innerHTML = '<p class="etv-empty">Aucune ligne n\'a pu être extraite de la plage indiquée.</p>';
+    return;
+  }
+
+  const thead = table.headers.map((h, i) => `<th>${h || `Colonne ${i + 1}`}</th>`).join("");
+  const tbody = table.rows
+    .map((row) => `<tr>${row.map((cell) => `<td>${cell ?? ""}</td>`).join("")}</tr>`)
+    .join("");
+
+  root.innerHTML = `
+    <div class="etv-table-wrapper">
+      <table class="etv-table">
+        <thead><tr>${thead}</tr></thead>
+        <tbody>${tbody}</tbody>
+      </table>
+    </div>
+  `;
+}
+
+function loadWorkbookFromFile(file) {
+  showMessage("Lecture du fichier Excel…");
+
+  const reader = new FileReader();
+  reader.onload = () => {
+    try {
+      const data = new Uint8Array(reader.result);
+      const workbook = XLSX.read(data, { type: "array" });
+      const table = parseExcelTable(workbook, {
+        sheetName: "Activités entrantes",
+        headerRange: "B6:Q6",
+        contentRange: "B9:Q12",
+      });
+      render(table);
+    } catch (err) {
+      showMessage(err.message, "etv-error");
+    }
+  };
+  reader.onerror = () => {
+    showMessage("Impossible de lire le fichier sélectionné.", "etv-error");
+  };
+  reader.readAsArrayBuffer(file);
+}
+
+const fileInput = document.getElementById("fileInput");
+fileInput.addEventListener("change", (event) => {
+  const file = event.target.files && event.target.files[0];
+  if (!file) {
+    showMessage("Aucun fichier sélectionné.");
+    return;
+  }
+  loadWorkbookFromFile(file);
+});
+
+showMessage("Choisissez un fichier Excel puis attendez le rendu du tableau.");
+</script>
+</body>
+</html>
